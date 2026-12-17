@@ -34,6 +34,7 @@ export default class Config implements ConfigInterface {
 
   private readonly JSON_KEYS = ["clientId", "token", ...this.MODIFIABLE_FIELDS];
   private readonly ARRAY_VALUES = ["acceptedExtensions", "elevatedRoles"];
+  private needsRewrite = false;
 
   // biome-ignore lint/suspicious/noExplicitAny: we make sure that the type is correct all around this class
   [index: string]: any;
@@ -49,23 +50,7 @@ export default class Config implements ConfigInterface {
   public set(field: string, value: string[]): ConfigValue {
     if (!this.JSON_KEYS.includes(field)) throw Error(`Unknown config option: ${field}`);
 
-    let newValue: ConfigValue;
-
-    switch (typeof this[field]) {
-      case "string":
-        newValue = field === "game" ? value.join(" ") : value[0];
-        break;
-      case "number":
-        newValue = Number.parseFloat(value[0]);
-        break;
-      case "boolean":
-        newValue = value[0].toLowerCase() === "true";
-        break;
-      // case "object":
-      default:
-        newValue = value;
-        break;
-    }
+    const newValue = this.coerceValue(field, value);
 
     this[field] = newValue;
     this.writeToConfig();
@@ -74,8 +59,10 @@ export default class Config implements ConfigInterface {
   }
 
   public setFrom(data: ConfigInterface) {
-    Object.keys(data).forEach((field) => {
-      this[field] = data[field];
+    this.JSON_KEYS.forEach((field) => {
+      if (Object.prototype.hasOwnProperty.call(data, field)) {
+        this[field] = data[field];
+      }
     });
   }
 
@@ -85,7 +72,10 @@ export default class Config implements ConfigInterface {
       this.initializeWithSavedConfig();
     }
 
-    this.initializeFromEnvironmentVariables();
+    const envApplied = this.initializeFromEnvironmentVariables();
+    if (envApplied || this.needsRewrite) {
+      this.writeToConfig();
+    }
   }
 
   private initializeDefaultConfig() {
@@ -93,12 +83,22 @@ export default class Config implements ConfigInterface {
   }
 
   private initializeWithSavedConfig() {
-    // eslint-disable-next-line
-    const savedConfig = require(this.CONFIG_PATH);
-    this.setFrom(savedConfig);
+    try {
+      const savedConfig: unknown = JSON.parse(fs.readFileSync(this.CONFIG_PATH, "utf8"));
+      if (!savedConfig || typeof savedConfig !== "object" || Array.isArray(savedConfig)) {
+        throw new Error("Saved config is not a JSON object");
+      }
+
+      this.setFrom(savedConfig as ConfigInterface);
+    } catch (error) {
+      console.error(`Ignoring corrupt config at ${this.CONFIG_PATH}:`, error);
+      this.needsRewrite = true;
+    }
   }
 
-  private initializeFromEnvironmentVariables() {
+  private initializeFromEnvironmentVariables(): boolean {
+    let applied = false;
+
     Object.keys(process.env)
       .filter((envKey) => this.JSON_KEYS.includes(camelCase(envKey)))
       .forEach((envKey) => {
@@ -110,13 +110,34 @@ export default class Config implements ConfigInterface {
           envValue = envValue[0].split(",");
         }
 
-        this.set(configKey, envValue);
+        this[configKey] = this.coerceValue(configKey, envValue);
+        applied = true;
       });
+
+    return applied;
+  }
+
+  private coerceValue(field: string, value: string[]): ConfigValue {
+    switch (typeof this[field]) {
+      case "string":
+        return field === "game" ? value.join(" ") : value[0];
+      case "number":
+        return Number.parseFloat(value[0]);
+      case "boolean":
+        return value[0].toLowerCase() === "true";
+      // case "object":
+      default:
+        return value;
+    }
   }
 
   private writeToConfig() {
-    fs.writeFile(this.CONFIG_PATH, JSON.stringify(this, this.JSON_KEYS, 2), (error) => {
-      if (error) console.error(error);
-    });
+    const tmpPath = `${this.CONFIG_PATH}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify(this, this.JSON_KEYS, 2));
+      fs.renameSync(tmpPath, this.CONFIG_PATH);
+    } catch (error) {
+      console.error(error);
+    }
   }
 }
